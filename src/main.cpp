@@ -17,7 +17,7 @@
 #include <PrinterParse.h>
 #include "kobra_backend.h"
 
-#define FW_VERSION "v2.2.1"
+#define FW_VERSION "v2.3.0"
 
 // Build with -DPERF_DEBUG to log how long the slow operations take.
 #ifdef PERF_DEBUG
@@ -736,7 +736,7 @@ void updateKeyboardInputBox();
 void drawColorPickerModal(int idx);
 void drawPrintOptionsModal();
 void updateDynamicUI();
-void sendGcode(String command);
+bool sendGcode(String command, bool always = false);
 void startPrinterPolling();
 bool applyPrinterSnapshot();
 void handleRoot();
@@ -753,6 +753,7 @@ void touchCalibrate();
 void showToast(String title, String msg, bool isError = false);
 void drawToast();
 void drawBootLogo();
+bool getTouchCoord(int &x, int &y);
 void configModeCallback(WiFiManager *myWiFiManager);
 String urlEncode(String str);
 void applyTheme();
@@ -801,6 +802,14 @@ void audioTask(void *parameter) {
      audio.loop();
   }
 }
+
+#include "boot_splash.h"
+#include "gcode_patch.h"
+
+#ifdef BOARD_40_INCH
+uint16_t cal40[5];                 // touch calibration in use, needed to flip the screen
+#endif
+static bool pauseModalResumes = false;   // what the YES button on the pause pop-up will do
 
 #define PIN_BAT_ADC 34
 float getBatteryVoltage() {
@@ -915,35 +924,139 @@ void drawToast() {
   tft.setTextDatum(TL_DATUM);
 }
 
-void drawBootLogo() {
-  tft.fillScreen(BG_COLOR);
-  tft.drawRect(10, 10, SCREEN_W - 20, SCREEN_H - 20, ACCENT_CYAN);
-  tft.drawRect(12, 12, SCREEN_W - 24, SCREEN_H - 24, tft.color565(50, 55, 65));
-  tft.drawLine(10, 40, 30, 40, ACCENT_CYAN);
-  tft.drawLine(30, 40, 40, 30, ACCENT_CYAN);
-  tft.drawLine(40, 30, 100, 30, ACCENT_CYAN);
-  tft.drawLine(SCREEN_W - 10, SCREEN_H - 40, SCREEN_W - 30, SCREEN_H - 40, ACCENT_CYAN);
-  tft.drawLine(SCREEN_W - 30, SCREEN_H - 40, SCREEN_W - 40, SCREEN_H - 30, ACCENT_CYAN);
-  tft.drawLine(SCREEN_W - 40, SCREEN_H - 30, SCREEN_W - 100, SCREEN_H - 30, ACCENT_CYAN);
-  
-  tft.setTextColor(ACCENT_CYAN);
-  tft.setTextDatum(MC_DATUM);
-  
-#if defined(BOARD_WAVESHARE_43) || defined(BOARD_SUNTON_70)
-  tft.drawString("ADVANCED", SCREEN_W/2, PY(90), 4); 
-#else
-  tft.drawString("CYD", SCREEN_W/2, PY(90), 4); 
-#endif
+// The boot screen itself is in boot_splash.h (animated logo + text).
+static BootLook bootLook() {
+  return { BG_COLOR, ACCENT_CYAN, tft.color565(50, 55, 65), (uint16_t)(currentTheme == 1 ? TFT_BLACK : TFT_WHITE), TEXT_GRAY };
+}
 
-  tft.setTextColor(TFT_WHITE);
-  tft.drawString("SNAPMAKER U1 SCREEN", SCREEN_W/2, PY(130), 2);
+void drawBootLogo() {
+#if defined(BOARD_WAVESHARE_43) || defined(BOARD_SUNTON_70)
+  const char *title = "SNAPMAKER U1 SCREEN";
+#else
+  const char *title = "CYD SNAPMAKER U1 SCREEN";
+#endif
+  bootSplash(bootLook(), title, String(FW_VERSION) + " - Made by Nates Print Shop", printerTypeLabel(printerType));
+}
+
+// Is anything pressing the screen? Works before the touch is calibrated.
+static bool anyTouch() {
+#if defined(BOARD_CYD_28)
+  int a, b;
+  return touch.readRaw(a, b);
+#elif defined(BOARD_40_INCH)
+  return tft.getTouchRawZ() > 350;
+#else
+  int x, y;
+  return getTouchCoord(x, y);
+#endif
+}
+
+// Turn the picture upside down (screen mounted the other way up in a case), keep
+// the touch calibration right by mirroring it, and restart.
+static void flipScreen() {
+  int r = preferences.getInt("rotation", 3);
+  preferences.putInt("rotation", (r + 2) % 4);     // 3 <-> 1, 0 <-> 2
+#if defined(BOARD_CYD_28)
+  if (isCalibrated) {
+    int newRot = (r + 2) % 4;
+    preferences.putInt("tcX0", touch.x1); preferences.putInt("tcX1", touch.x0);
+    preferences.putInt("tcY0", touch.y1); preferences.putInt("tcY1", touch.y0);
+    preferences.putBool("tcSwap", touch.swapXY);
+    preferences.putInt("tcRot", newRot);
+    preferences.putBool("tcV2", true);
+    if (sdCardReady) {
+      File file = SD.open("/calibration.json", FILE_WRITE);
+      if (file) {
+        JsonDocument doc;
+        doc["v"] = 2; doc["rot"] = newRot;
+        doc["x0"] = touch.x1; doc["x1"] = touch.x0;
+        doc["y0"] = touch.y1; doc["y1"] = touch.y0; doc["swap"] = touch.swapXY;
+        serializeJson(doc, file); file.close();
+      }
+    }
+  }
+#elif defined(BOARD_40_INCH)
+  if (isCalibrated) {                              // bits 1 and 2 = mirror X, mirror Y
+    cal40[4] ^= 6;
+    preferences.putInt("cal0", cal40[0]); preferences.putInt("cal1", cal40[1]);
+    preferences.putInt("cal2", cal40[2]); preferences.putInt("cal3", cal40[3]);
+    preferences.putInt("cal4", cal40[4]); preferences.putBool("isCalibrated", true);
+    if (sdCardReady) {
+      File file = SD.open("/calibration.json", FILE_WRITE);
+      if (file) {
+        JsonDocument doc;
+        JsonArray a = doc["cal"].to<JsonArray>();
+        for (int i = 0; i < 5; i++) a.add(cal40[i]);
+        doc["is_40"] = true;
+        serializeJson(doc, file); file.close();
+      }
+    }
+  }
+#endif
+  tft.fillScreen(BG_COLOR);
+  tft.setTextDatum(MC_DATUM);
   tft.setTextColor(ACCENT_CYAN);
-  tft.drawString(String(FW_VERSION) + " - Made by Nates Print Shop", SCREEN_W/2, PY(155), 1);
-  tft.setTextColor(TFT_WHITE);
-  tft.drawString(printerTypeLabel(printerType), SCREEN_W/2, PY(172), 1);
-  tft.setTextColor(TEXT_GRAY);
-  tft.drawString("Initializing Core Systems...", SCREEN_W/2, PY(190), 1);
+  tft.drawString("Flipping the screen...", SCREEN_W/2, SCREEN_H/2, 2);
+  Serial.printf("Screen flipped, rotation is now %d\n", (r + 2) % 4);
+  delay(1200);
+  ESP.restart();
+}
+
+// Holding a finger on the screen for a second flips it. A bar along the bottom edge
+// fills while it is held. Short gaps in the touch don't matter; lifting off cancels.
+static void flipIfHeld() {
+  const unsigned long HOLD = 1000;
+  const int h = PY(5), y = SCREEN_H - h;
+  unsigned long t0 = millis(), seen = t0;
+  while (millis() - seen < 250) {
+    if (anyTouch()) seen = millis();
+    unsigned long held = seen - t0;
+    if (held >= HOLD) flipScreen();              // restarts, never comes back
+    tft.fillRect(0, y, (int)(SCREEN_W * held / HOLD), h, ACCENT_CYAN);
+    delay(20);
+  }
+  tft.fillRect(0, y, SCREEN_W, h, BG_COLOR);
+}
+
+// WiFiManager blocks setup() while its setup page is up, so a small task watches
+// for the long press. It is the only thing using the touch or drawing at that time.
+static volatile int flipWatch = 0;                 // 0 = off, 1 = running, 2 = asked to stop
+// Battery level in the top right corner of the Wi-Fi setup page. The setting for it is on
+// the web page, which can't be reached yet, so here it shows whenever a battery reads sane.
+static void drawSetupBattery() {
+#if !defined(BOARD_WAVESHARE_43) && !defined(BOARD_SUNTON_70)      // no battery reading on those
+  static float volts = 0;
+  static int shown = -2;
+  float v = getBatteryVoltage();
+  volts = (volts == 0) ? v : volts * 0.7f + v * 0.3f;               // steady the last digit
+  int pct = (volts > 2.8f && volts < 4.5f) ? getBatteryPercentage(volts) : -1;
+  int key = pct < 0 ? -1 : (int)(volts * 100 + 0.5f);
+  if (key == shown) return;
+  shown = key;
+  Serial.printf("Battery %.2f V, %d%%\n", volts, pct);
+  tft.fillRect(PX(170), PY(4), PX(148), PY(20), BG_COLOR);
+  if (pct < 0) return;
+  uint16_t c = pct > 40 ? TFT_GREEN : pct > 15 ? TFT_YELLOW : TFT_RED;
+  int x = PX(276), y = PY(7), w = PX(32), h = PY(14);
+  tft.drawRect(x, y, w, h, TEXT_GRAY);
+  tft.fillRect(x + w, y + h / 4, PX(3), h / 2, TEXT_GRAY);
+  tft.fillRect(x + 2, y + 2, (w - 4) * pct / 100, h - 4, c);
+  tft.setTextDatum(MR_DATUM);
+  tft.setTextColor(c);
+  tft.drawString(String(pct) + "%  " + String(volts, 2) + "V", x - PX(6), y + h / 2, 2);
   tft.setTextDatum(TL_DATUM);
+#endif
+}
+
+static void flipWatchTask(void *) {
+  unsigned long lastBat = 0;
+  while (flipWatch == 1) {
+    if (anyTouch()) flipIfHeld();
+    if (lastBat == 0 || millis() - lastBat > 3000) { lastBat = millis(); drawSetupBattery(); }
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  flipWatch = 0;
+  vTaskDelete(NULL);
 }
 
 void configModeCallback(WiFiManager *myWiFiManager) {
@@ -957,7 +1070,12 @@ void configModeCallback(WiFiManager *myWiFiManager) {
   tft.drawString(myWiFiManager->getConfigPortalSSID(), SCREEN_W/2, PY(150), 2);
   tft.setTextColor(TEXT_GRAY);
   tft.drawString("Then go to http://192.168.4.1", SCREEN_W/2, PY(190), 1);
+  tft.drawString("Upside down? Press and hold the screen", SCREEN_W/2, PY(215), 1);
   tft.setTextDatum(TL_DATUM);
+  if (flipWatch == 0) {
+    flipWatch = 1;
+    if (xTaskCreatePinnedToCore(flipWatchTask, "FlipWatch", 8192, NULL, 1, NULL, 1) != pdPASS) flipWatch = 0;
+  }
 }
 
 bool getTouchCoord(int &x, int &y) {
@@ -1113,7 +1231,8 @@ bool uploadFileToKlipper(String localPath, String remoteName, int yOffset) {
 
   while (f.available()) {
       size_t c = f.read(buf, 4096);
-      client.write(buf, c);
+      if (c == 0 || c > 4096) break;               // card pulled out
+      if (client.write(buf, c) != c) break;        // printer gone
       uploaded += c;
       
       if (fileLen > 0) {
@@ -1131,8 +1250,9 @@ bool uploadFileToKlipper(String localPath, String remoteName, int yOffset) {
   }
   
   free(buf);
-  client.print(tail);
   f.close();
+  if (uploaded != fileLen) { client.stop(); return false; }
+  client.print(tail);
 
   // Moonraker may need a while to process a large upload before replying.
   int statusCode = 0;
@@ -1149,7 +1269,6 @@ bool uploadFileToKlipper(String localPath, String remoteName, int yOffset) {
   }
   client.stop();
 
-  if (uploaded != fileLen) return false;
   return (statusCode >= 200 && statusCode < 300);
 }
 
@@ -1201,6 +1320,7 @@ bool kobraUploadFromSD(const String &localPath, const String &remoteName, int yO
   tft.drawRect(PX(30), PY(yOffset), PX(260), PY(20), tft.color565(50, 55, 65));
   while (f.available()) {
     size_t c = f.read(buf, 4096);
+    if (c == 0 || c > 4096) break;                 // card pulled out
     if (client.write(buf, c) != c) break;
     uploaded += c;
     int p = fileLen ? (int)(((uint64_t)uploaded * 100) / fileLen) : 100;
@@ -1213,8 +1333,9 @@ bool kobraUploadFromSD(const String &localPath, const String &remoteName, int yO
     server.handleClient(); yield();
   }
   free(buf);
-  client.print(tail);
   f.close();
+  if (uploaded != fileLen) { client.stop(); err = "Upload interrupted"; return false; }
+  client.print(tail);
 
   // Reply: {"code":200,"data":{"gcode":"<name>"},"message":"success"}
   String resp; unsigned long deadline = millis() + 30000;
@@ -1223,7 +1344,6 @@ bool kobraUploadFromSD(const String &localPath, const String &remoteName, int yO
     server.handleClient(); delay(10);
   }
   client.stop();
-  if (uploaded != fileLen) { err = "Upload interrupted"; return false; }
   int b = resp.indexOf("\r\n\r\n");
   JsonDocument r;
   if (b < 0 || deserializeJson(r, resp.substring(b + 4)) || (r["code"] | 0) != 200) {
@@ -1292,6 +1412,7 @@ static bool k2CopyRemapped(Stream &in, uint32_t total, File &out, int to, int yO
     }
     idleSince = millis();
     int got = in.readBytes(ibuf, min(avail, 4096));
+    if (got <= 0) { ok = false; break; }            // card pulled out
     for (int i = 0; i < got; i++) {
       char ch = (char)ibuf[i];
       if (len == sizeof line - 1) { put(line, len); len = 0; longLine = true; }
@@ -1399,6 +1520,53 @@ void kobraPrintFromSD(const String &filename) {
   if (ok) drawHomeTab(); else drawPrintTab();
 }
 
+// U1: copy `in` to `out` with the print options put in (gcode_patch.h). True only when every
+// byte was read AND written: a full card or a dropped connection gives false.
+static bool u1CopyPatched(Stream &in, uint32_t total, File &out, const String &injection, int t0, WiFiClient *net) {
+  uint8_t *ibuf = (uint8_t*)malloc(4096), *obuf = (uint8_t*)malloc(4096);
+  if (!ibuf || !obuf) { free(ibuf); free(obuf); return false; }
+  size_t olen = 0; uint32_t written = 0;
+  auto put = [&](const char *p, size_t n) -> bool {
+    while (n) {
+      size_t c = min(n, (size_t)4096 - olen);
+      memcpy(obuf + olen, p, c); olen += c; p += c; n -= c;
+      if (olen == 4096) { if (out.write(obuf, olen) != olen) return false; written += olen; olen = 0; }
+    }
+    return true;
+  };
+  auto *patch = new (std::nothrow) GcodePatcher<decltype(put)>(put, injection.c_str(), t0);
+  bool ok = patch != nullptr;
+  uint32_t done = 0; int lastP = -1;
+  unsigned long idleSince = millis();
+  tft.drawRect(PX(30), PY(90), PX(260), PY(20), tft.color565(50, 55, 65));
+  while (ok && (total == 0 || done < total)) {
+    int avail = in.available();
+    if (avail <= 0) {
+      if (!net || (!net->connected() && !net->available())) break;     // nothing more is coming
+      if (millis() - idleSince > 15000) { ok = false; break; }
+      server.handleClient(); delay(2); continue;
+    }
+    idleSince = millis();
+    int got = in.readBytes(ibuf, min(avail, 4096));
+    if (got <= 0) { ok = false; break; }            // card pulled out
+    ok = patch->feed((const char *)ibuf, got);
+    done += got;
+    int p = total ? (int)(((uint64_t)done * 100) / total) : -1;
+    if (p > lastP && p <= 100) {
+      tft.fillRect(PX(32), PY(92), (int)((p / 100.0) * PX(256)), PY(16), ACCENT_CYAN);
+      tft.setTextColor(BG_COLOR); tft.setTextDatum(MC_DATUM);
+      tft.drawString(String(p) + "%", SCREEN_W/2, PY(100), 1);
+      lastP = p;
+    }
+    server.handleClient(); yield();
+  }
+  ok = ok && patch->finish() && (total == 0 || done == total);
+  if (ok && olen) { ok = out.write(obuf, olen) == olen; written += olen; }
+  if (ok) { out.flush(); ok = out.size() == written; }
+  delete patch; free(ibuf); free(obuf);
+  return ok;
+}
+
 void launchPatchedPrint(String filename, int source, bool bBed, bool bTime, bool bAdv, int t0_map) {
   tft.fillScreen(BG_COLOR);
   tft.setTextColor(TFT_WHITE);
@@ -1433,149 +1601,32 @@ void launchPatchedPrint(String filename, int source, bool bBed, bool bTime, bool
       if (bTime) injection += " TIMELAPSE=1";
       if (bAdv) injection += " ADV_TOOL_MAPPING=1 T0_MAP=" + String(t0_map);
 
-      bool foundMacro = false;
-      int linesRead = 0;
-      uint32_t totalBytes = 0;
-      uint32_t processedBytes = 0;
-      int lastP = -1;
-      bool sourceOk = false;
-
-      tft.drawRect(PX(30), PY(90), PX(260), PY(20), tft.color565(50, 55, 65));
-
-      if (source == 0) { 
+      bool sourceOk = false, copied = false;
+      if (source == 0) {
           HTTPClient http;
-          http.begin("http://" + String(printerIP) + ":7125/server/files/gcodes/" + urlEncode(filename));
-          int httpCode = http.GET();
-          if (httpCode == 200) {
+          http.setConnectTimeout(3000); http.setTimeout(15000);
+          http.begin("http://" + String(printerIP) + ":" + String(printerPort) + "/server/files/gcodes/" + urlEncode(filename));
+          if (http.GET() == 200) {
               sourceOk = true;
-              int reportedSize = http.getSize();   // -1 when chunked / unknown
-              totalBytes = (reportedSize > 0) ? (uint32_t)reportedSize : 0;
-              
-              WiFiClient *stream = http.getStreamPtr();
-              String line; line.reserve(256);
-              uint8_t *fastBuf = (uint8_t*)malloc(4096);
-              
-              while(http.connected() && (totalBytes == 0 || processedBytes < totalBytes)) {
-                  if (stream->available()) {
-                      if (t0_map != 0 || (!foundMacro && linesRead < 500)) {
-                          line = stream->readStringUntil('\n');
-                          processedBytes += line.length() + 1;
-                          
-                          bool hasCr = line.endsWith("\r");
-                          if (hasCr) line.remove(line.length() - 1);
-                          
-                          if (t0_map != 0) {
-                              if (line.indexOf("T0") != -1) {
-                                  line.replace("T0 ", "T" + String(t0_map) + " ");
-                                  line.replace("T0\n", "T" + String(t0_map) + "\n");
-                                  line.replace("T0\r", "T" + String(t0_map) + "\r");
-                                  if(line.endsWith("T0")) line.replace("T0", "T" + String(t0_map));
-                              }
-                          }
-
-                          if (!foundMacro) {
-                              if (line.startsWith("START_PRINT") || line.startsWith("PRINT_START")) {
-                                  outFile.print(line + injection + (hasCr ? "\r\n" : "\n"));
-                                  foundMacro = true;
-                              } else {
-                                  outFile.print(line + (hasCr ? "\r\n" : "\n"));
-                              }
-                              linesRead++;
-                          } else {
-                              outFile.print(line + (hasCr ? "\r\n" : "\n"));
-                          }
-                      } else {
-                          if (fastBuf) {
-                              int c = stream->readBytes(fastBuf, 4096);
-                              if(c > 0) {
-                                  outFile.write(fastBuf, c);
-                                  processedBytes += c;
-                              }
-                          }
-                      }
-                      
-                      if (totalBytes > 0) {
-                          int p = (int)(((uint64_t)processedBytes * 100) / totalBytes);
-                          if (p > lastP && p <= 100) {
-                              tft.fillRect(PX(32), PY(92), (int)((p / 100.0) * PX(256)), PY(16), ACCENT_CYAN);
-                              tft.setTextColor(BG_COLOR);
-                              tft.drawString(String(p) + "%", SCREEN_W/2, PY(100), 1);
-                              lastP = p;
-                          }
-                      }
-                  }
-                  server.handleClient(); yield();
-              }
-              if(fastBuf) free(fastBuf);
+              int size = http.getSize();            // -1 when the printer doesn't say
+              WiFiClient *net = http.getStreamPtr();
+              copied = u1CopyPatched(*net, size > 0 ? (uint32_t)size : 0, outFile, injection, t0_map, net);
           }
           http.end();
-      } else { 
+      } else {
           File inFile = SD.open("/" + filename, FILE_READ);
           if (inFile) {
               sourceOk = true;
-              totalBytes = inFile.size();
-              String line; line.reserve(256);
-              uint8_t *fastBuf = (uint8_t*)malloc(4096);
-              
-              while (inFile.available()) {
-                  if (t0_map != 0 || (!foundMacro && linesRead < 500)) {
-                      line = inFile.readStringUntil('\n');
-                      processedBytes += line.length() + 1;
-                      
-                      bool hasCr = line.endsWith("\r");
-                      if (hasCr) line.remove(line.length() - 1);
-                      
-                      if (t0_map != 0) {
-                          if (line.indexOf("T0") != -1) {
-                              line.replace("T0 ", "T" + String(t0_map) + " ");
-                              line.replace("T0\n", "T" + String(t0_map) + "\n");
-                              line.replace("T0\r", "T" + String(t0_map) + "\r");
-                              if(line.endsWith("T0")) line.replace("T0", "T" + String(t0_map));
-                          }
-                      }
-
-                      if (!foundMacro) {
-                          if (line.startsWith("START_PRINT") || line.startsWith("PRINT_START")) {
-                              outFile.print(line + injection + (hasCr ? "\r\n" : "\n"));
-                              foundMacro = true;
-                          } else {
-                              outFile.print(line + (hasCr ? "\r\n" : "\n"));
-                          }
-                          linesRead++;
-                      } else {
-                          outFile.print(line + (hasCr ? "\r\n" : "\n"));
-                      }
-                  } else {
-                      if (fastBuf) {
-                          int c = inFile.read(fastBuf, 4096);
-                          if (c > 0) {
-                              outFile.write(fastBuf, c);
-                              processedBytes += c;
-                          }
-                      }
-                  }
-                  
-                  if (totalBytes > 0) {
-                      int p = (int)(((uint64_t)processedBytes * 100) / totalBytes);
-                      if (p > lastP && p <= 100) {
-                          tft.fillRect(PX(32), PY(92), (int)((p / 100.0) * PX(256)), PY(16), ACCENT_CYAN);
-                          tft.setTextColor(BG_COLOR);
-                          tft.drawString(String(p) + "%", SCREEN_W/2, PY(100), 1);
-                          lastP = p;
-                      }
-                  }
-                  server.handleClient(); yield();
-              }
-              if(fastBuf) free(fastBuf);
+              copied = u1CopyPatched(inFile, inFile.size(), outFile, injection, t0_map, nullptr);
               inFile.close();
           }
       }
       outFile.close();
 
-      // Never upload/print a missing or truncated copy.
-      if (!sourceOk || (totalBytes > 0 && processedBytes < totalBytes)) {
+      // Never upload/print a missing, damaged or cut-off copy.
+      if (!copied) {
           SD.remove("/dump_zone/" + targetFilename);
-          showToast("Error", sourceOk ? "Download incomplete!" : "Could not read source file!", true);
+          showToast("Not printed", sourceOk ? "File copy failed (SD card full?)" : "Could not read the file", true);
           activeModal = 0; currentTab = 0; forceRedrawForToast = true; return;
       }
 
@@ -1605,11 +1656,14 @@ void launchPatchedPrint(String filename, int source, bool bBed, bool bTime, bool
   delay(300); 
 
   HTTPClient http;
+  http.setConnectTimeout(2000); http.setTimeout(8000);
   http.begin("http://" + String(printerIP) + ":" + String(printerPort) + "/printer/print/start?filename=" + urlEncode(targetFilename));
-  http.POST("");
+  int code = http.POST("");
   http.end();
-  
-  showToast("Print Started", "File mapped & launched!");
+
+  if (code == 200) showToast("Print Started", needsPatching ? "File mapped & launched!" : targetFilename);
+  else if (code == HTTPC_ERROR_READ_TIMEOUT) showToast("Print sent", "No answer yet, check the printer", true);
+  else showToast("Print failed", code > 0 ? "Printer answered " + String(code) : String("Printer not answering"), true);
   
   activeModal = 0;
   currentTab = 0;
@@ -1931,7 +1985,9 @@ void setup() {
   int screenRotation = preferences.getInt("rotation", 3);
   
 #if defined(BOARD_WAVESHARE_43) || defined(BOARD_SUNTON_70)
-  if (screenRotation == 3) screenRotation = 0; 
+  // These panels are wide by nature: 0 is the normal way up, 2 is upside down.
+  if (screenRotation == 3) screenRotation = 0;
+  else if (screenRotation == 1) screenRotation = 2;
 #endif
 
   tft.setRotation(screenRotation);
@@ -2075,6 +2131,7 @@ void setup() {
 #endif
 
 tcMode = preferences.getInt("tcMode", 0);
+  bootStatus(sdCardReady ? "SD card OK" : "No SD card", 30, bootLook());
 
 #if defined(BOARD_40_INCH) || defined(BOARD_WAVESHARE_43) || defined(BOARD_SUNTON_70)
   if (tcMode > 0) {
@@ -2154,6 +2211,7 @@ tcMode = preferences.getInt("tcMode", 0);
               uint16_t calData[5];
               for(int i=0; i<5; i++) calData[i] = doc["cal"][i];
               tft.setTouch(calData);
+              memcpy(cal40, calData, sizeof(cal40));
               loadedFromSD = true;
               isCalibrated = true;
           }
@@ -2171,9 +2229,14 @@ tcMode = preferences.getInt("tcMode", 0);
         calData[3] = preferences.getInt("cal3", 0);
         calData[4] = preferences.getInt("cal4", 0);
         tft.setTouch(calData);
+        memcpy(cal40, calData, sizeof(cal40));
      }
   }
 #endif
+
+  // A finger held on the screen while it starts turns the picture upside down.
+  if (anyTouch()) { bootStatus("Keep holding to flip the screen", 40, bootLook()); flipIfHeld(); }
+  bootStatus("Joining Wi-Fi...", 50, bootLook());
 
   WiFiManager wm;
   wm.setSaveConfigCallback(saveConfigCallback);
@@ -2199,15 +2262,23 @@ tcMode = preferences.getInt("tcMode", 0);
     }
   });
 
-  if (!wm.autoConnect(defaultAP.c_str())) ESP.restart();
+  // Known network but no answer (router still starting after a power cut): try again after
+  // 3 minutes instead of sitting on the setup page forever. Not while someone is using it.
+  WiFi.mode(WIFI_STA);             // the saved network can only be read with Wi-Fi started
+  if (wm.getWiFiIsSaved()) { wm.setConfigPortalTimeout(180); wm.setAPClientCheck(true); }
+  bool joined = wm.autoConnect(defaultAP.c_str());
+  bool portalShown = flipWatch != 0;
+  if (flipWatch) { flipWatch = 2; while (flipWatch) delay(10); }
+  if (!joined) ESP.restart();
+  if (!portalShown) bootStatus("Wi-Fi OK  " + WiFi.localIP().toString(), 80, bootLook());
   // Wi-Fi power save delays every incoming packet (~300 ms pings), so TCP acks
   // trickle in, web pages stall mid-send and pile up memory; on the no-PSRAM
   // boards that starved the Kobra's TLS link. The screens are mains powered.
   WiFi.setSleep(false);
   
   if (shouldSaveConfig) {
-    strcpy(printerIP, custom_ip.getValue());
-    strcpy(printerName, custom_name.getValue());
+    strlcpy(printerIP, custom_ip.getValue(), sizeof(printerIP));
+    strlcpy(printerName, custom_name.getValue(), sizeof(printerName));
     preferences.putString("printer_ip", printerIP);
     preferences.putString("printer_name", printerName);
   }
@@ -2306,6 +2377,7 @@ tcMode = preferences.getInt("tcMode", 0);
 
   server.begin();
   startPrinterPolling();
+  if (!portalShown) bootStatus("Looking for the printer...", 100, bootLook());
   if (printerType != PT_KOBRA) fetchKlipperFiles();   // Moonraker printers (U1, K2)
 
   if (!isCalibrated) {
@@ -2315,6 +2387,14 @@ tcMode = preferences.getInt("tcMode", 0);
     drawSidebar();
     if (currentTab == 1) drawToolheadTab(); else drawHomeTab();
   }
+}
+
+// Moving, homing or changing tools in the middle of a print ruins it. Homing is also
+// refused while paused (the part is still on the bed); jogging is allowed then.
+static bool moveBlocked(bool homing) {
+  if (currentState != "printing" && !(homing && currentState == "paused")) return false;
+  showToast("Not now", currentState == "paused" ? "Print is paused, can't home" : "Not while a print is running", true);
+  return true;
 }
 
 void loop() {
@@ -2341,7 +2421,16 @@ void loop() {
     if (++cnt >= 200) { Serial.printf("PERF touch read avg %lu ms, max %lu ms\n", sum / cnt, mx); cnt = 0; sum = 0; mx = 0; } }
   if (perfTouched) Serial.printf("PERF touch at %d,%d\n", touchX, touchY);
 #endif
-  if (perfTouched) {
+  // One press = one action: the finger has to lift before the next one counts, so a
+  // held press can't also hit a button on the pop-up it just opened.
+  static bool fingerDown = false;
+  static unsigned long fingerUpAt = 0;
+  bool freshTouch = perfTouched && !fingerDown;
+  if (perfTouched) { fingerDown = true; fingerUpAt = 0; }
+  else if (fingerUpAt == 0) fingerUpAt = millis() | 1;
+  else if (millis() - fingerUpAt > 50) fingerDown = false;
+
+  if (freshTouch) {
 
     // Touches are no longer ignored while a toast is showing (that locked the
     // screen for 3s after every button press).
@@ -2360,12 +2449,10 @@ void loop() {
         bool handledTouch = false;
         
         if (activeModal == 1 || activeModal == 2) {
-          if (touchY > PY(30)) {
-              int r = 0;
-              if (touchY > PY(95) && touchY < PY(155)) r = 1;
-              else if (touchY >= PY(155)) r = 2;
-              
-              int c = (touchX > PX(160)) ? 1 : 0;
+          // Only the drawn buttons heat something; anywhere else cancels, as the text says.
+          int r = (touchY - PY(45)) / PY(60), c = touchX >= PX(180) ? 1 : 0;
+          int bx = PX(60) + c * PX(130), by = PY(45) + r * PY(60);
+          if (touchY >= PY(45) && r < 3 && touchY < by + PY(45) && touchX >= bx && touchX < bx + PX(110)) {
               int i = r * 2 + c;
               
               int val = (activeModal == 1) ? presetBed[i] : presetTool[i];
@@ -2409,14 +2496,15 @@ void loop() {
               int r = (touchY > PY(100)) ? 1 : 0;
               int c = (touchX > PX(160)) ? 1 : 0;
               int i = r * 2 + c;
-              sendGcode("T" + String(i));
-              showToast("Tool Change", "Swapped to T" + String(i+1));
+              if (!moveBlocked(false)) {
+                sendGcode("T" + String(i));
+                showToast("Tool Change", "Swapped to T" + String(i+1));
+              }
               int dummyX, dummyY; while(getTouchCoord(dummyX, dummyY)) { delay(10); server.handleClient(); yield(); }
               closedModal = true; handledTouch = true; 
           } else if (touchY >= PY(160) && touchY < PY(230)) {
               String parkCmd = (activeTool <= 0) ? "park_extruder" : "park_extruder" + String(activeTool);
-              sendGcode(parkCmd); 
-              showToast("Tool Change", "Parking Tool");
+              if (!moveBlocked(false)) { sendGcode(parkCmd); showToast("Tool Change", "Parking Tool"); }
               int dummyX, dummyY; while(getTouchCoord(dummyX, dummyY)) { delay(10); server.handleClient(); yield(); }
               closedModal = true; handledTouch = true;
           } else { closedModal = true; }
@@ -2427,9 +2515,8 @@ void loop() {
                   closedModal = true; handledTouch = true; 
               }
               else if (touchX > PX(180) && touchX < PX(280)) { 
-                  if (printerType == PT_KOBRA) kobraPrintControl("stop"); else
-                  sendGcode("CANCEL_PRINT"); 
-                  showToast("Command", "Cancelling...", true);
+                  bool sent = printerType == PT_KOBRA ? kobraPrintControl("stop") : sendGcode("CANCEL_PRINT", true);
+                  showToast(sent ? "Command" : "NOT SENT", sent ? "Cancelling..." : "Stop it at the printer", true);
                   closedModal = true; handledTouch = true; 
               }
           } else { closedModal = true; }
@@ -2440,14 +2527,12 @@ void loop() {
                   closedModal = true; handledTouch = true; 
               }
               else if (touchX > PX(180) && touchX < PX(280)) { 
-                  if (currentState == "paused") { 
-                    if (printerType == PT_KOBRA) kobraPrintControl("resume"); else
-                    sendGcode("RESUME"); 
-                    showToast("Command", "Resuming print..."); 
+                  if (pauseModalResumes) { 
+                    bool sent = printerType == PT_KOBRA ? kobraPrintControl("resume") : sendGcode("RESUME");
+                    showToast(sent ? "Command" : "NOT SENT", sent ? "Resuming print..." : "Printer not answering", !sent); 
                   } else { 
-                    if (printerType == PT_KOBRA) kobraPrintControl("pause"); else
-                    sendGcode("PAUSE"); 
-                    showToast("Command", "Pausing print..."); 
+                    bool sent = printerType == PT_KOBRA ? kobraPrintControl("pause") : sendGcode("PAUSE", true);
+                    showToast(sent ? "Command" : "NOT SENT", sent ? "Pausing print..." : "Pause it at the printer", !sent); 
                   }
                   closedModal = true; handledTouch = true; 
               }
@@ -2491,7 +2576,8 @@ void loop() {
             String pickCmd = (tIdx == 0) ? "pick_extruder" : "pick_extruder" + String(tIdx);
             String parkCmd = (tIdx == 0) ? "park_extruder" : "park_extruder" + String(tIdx);
 
-            if (touchX < PX(160)) { 
+            if (moveBlocked(false)) { }
+            else if (touchX < PX(160)) { 
               if (toolAttached[tIdx]) { sendGcode(parkCmd); showToast("Tool", "Parking..."); }
               else { sendGcode(pickCmd); showToast("Tool", "Attaching T" + String(tIdx+1)); }
               toolAttached[tIdx] = !toolAttached[tIdx];
@@ -2797,9 +2883,13 @@ void loop() {
           if (touchY > PY(140) && touchY < PY(180) && touchX > PX(180) && touchX < PX(280)) {
               if (printerType == PT_K2) { k2StartPrint(selectedFile, printTabSource == 1); lastTouchTime = millis(); return; }
               if (printTabSource == 2) { kobraPrintFromSD(selectedFile); lastTouchTime = millis(); return; }
-              kobraStartPrint(selectedFile, printTabSource == 1);
-              showToast("Print", "Starting on the printer...", true);
-              currentTab = 0;
+              if (selectedFile.length() >= 63) {     // the list holds 63 characters, the rest is missing
+                showToast("Name too long", "Start it at the printer", true);
+              } else {
+                kobraStartPrint(selectedFile, printTabSource == 1);
+                showToast("Print", "Starting on the printer...", true);
+                currentTab = 0;
+              }
           }
           closedModal = true; handledTouch = true;
         }
@@ -2955,6 +3045,7 @@ void loop() {
           if (touchX > PX(180) && touchX < PX(230)) moveDist = 10.0;
           if (touchX > PX(240) && touchX < PX(290)) moveDist = 50.0;
           drawMoveTab(); 
+        } else if (moveBlocked(touchY > PY(130) && touchY < PY(170) && ((touchX > PX(120) && touchX < PX(160)) || (touchX > PX(235) && touchX < PX(285))))) {
         } else if (printerType == PT_KOBRA) {
           // Same buttons, sent as the Kobra's own axis messages (axis 2 = X, 1 = Y, 3 = Z).
           String d = String(moveDist, moveDist < 1 ? 1 : 0);
@@ -3271,6 +3362,7 @@ void touchCalibrate() {
   }
 
   tft.setTouch(calData);
+  memcpy(cal40, calData, sizeof(cal40));
   isCalibrated = true;
   tft.fillScreen(BG_COLOR);
   tft.setTextColor(TFT_GREEN, BG_COLOR); 
@@ -3443,19 +3535,20 @@ void drawPauseModal() {
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(TFT_WHITE, BG_COLOR);
   tft.setTextFont(2);
-  tft.drawString(currentState == "paused" ? "RESUME PRINT?" : "PAUSE PRINT?", PX(42) + (SCREEN_W-PX(42))/2, PY(60));
+  pauseModalResumes = currentState == "paused";    // YES does what is written here, even if the state changes
+  tft.drawString(pauseModalResumes ? "RESUME PRINT?" : "PAUSE PRINT?", PX(42) + (SCREEN_W-PX(42))/2, PY(60));
   
   tft.setTextFont(1);
   tft.setTextColor(TEXT_GRAY, BG_COLOR);
-  tft.drawString(currentState == "paused" ? "Are you sure you want to resume?" : "Are you sure you want to pause?", PX(42) + (SCREEN_W-PX(42))/2, PY(100));
+  tft.drawString(pauseModalResumes ? "Are you sure you want to resume?" : "Are you sure you want to pause?", PX(42) + (SCREEN_W-PX(42))/2, PY(100));
 
   tft.fillRoundRect(PX(60), PY(140), PX(100), PY(40), 6, tft.color565(50, 55, 65));
   tft.setTextColor(TFT_WHITE);
   tft.drawString("NO (Back)", PX(110), PY(160));
 
-  uint16_t btnColor = (currentState == "paused") ? ACCENT_CYAN : BTN_BLUE;
+  uint16_t btnColor = pauseModalResumes ? ACCENT_CYAN : BTN_BLUE;
   tft.fillRoundRect(PX(180), PY(140), PX(100), PY(40), 6, btnColor);
-  tft.setTextColor(currentState == "paused" ? BG_COLOR : TFT_WHITE, btnColor);
+  tft.setTextColor(pauseModalResumes ? BG_COLOR : TFT_WHITE, btnColor);
   tft.drawString("YES", PX(230), PY(160));
   tft.setTextDatum(TL_DATUM);
 }
@@ -4634,17 +4727,34 @@ static int queryEstimate(const char *ip, uint16_t port, const String &file) {
 
 // Kobra: MQTT pushes partial reports; turn the merged state into a snapshot
 // once a second. The TLS session lives in this task (kobra_backend.cpp).
+// Wi-Fi gone for 20 s: say so, instead of leaving the last temperatures and a Stop
+// button that can't work on the screen.
+static bool wifiLost() {
+  static unsigned long since = 0;
+  if (WiFi.status() == WL_CONNECTED) { since = 0; return false; }
+  if (since == 0) since = millis() | 1;
+  if (millis() - since > 20000) {
+    PrinterSnapshot s;
+    s.ok = false; s.offline = true;
+    xSemaphoreTake(pollMutex, portMAX_DELAY);
+    pollSnap = s; pollReady = true;
+    xSemaphoreGive(pollMutex);
+  }
+  return true;
+}
+
 static void kobraPollLoop() {
   unsigned long lastSnap = 0;
   for (;;) {
-    if (WiFi.status() != WL_CONNECTED) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
+    if (wifiLost()) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
     char ip[32];
     strlcpy(ip, printerIP, sizeof(ip));
     KobraLink link = kobraService(ip);
     // Boards without PSRAM: once memory is broken up, a new TLS handshake can't
     // find the ~16 KB it needs, so a dropped link may never come back. After 3 min
     // down, restart quietly — but at most once per 30 min of uptime.
-    if (!psramFound() && link != KB_CONNECTED && kobraDownForMs() > 180000UL && millis() > 1800000UL) {
+    if (!psramFound() && link != KB_CONNECTED && kobraDownForMs() > 180000UL && millis() > 1800000UL &&
+        heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 24000) {      // not just a printer that is switched off
       Serial.println("Kobra link down 3 min with fragmented memory: restarting");
       delay(200);
       ESP.restart();
@@ -4691,7 +4801,7 @@ void printerPollTask(void *param) {
   int fails = 0;
   bool offline = false;
   for (;;) {
-    if (WiFi.status() == WL_CONNECTED) {
+    if (!wifiLost()) {
       char ip[32];
       strlcpy(ip, printerIP, sizeof(ip));   // printerIP only changes on user edits
       PERF_T0(poll)
@@ -4770,9 +4880,11 @@ bool applyPrinterSnapshot() {
   return true;
 }
 
-void sendGcode(String command) {
-  if (printerType == PT_KOBRA) return;     // watch-only, and no Moonraker
-  if (printerOffline) { Serial.println("sendGcode skipped: printer offline"); return; }
+// Returns false when the printer refused it or never got it. always = try even if the
+// printer looks offline (Stop and Pause are worth the attempt).
+bool sendGcode(String command, bool always) {
+  if (printerType == PT_KOBRA) return false;     // watch-only, and no Moonraker
+  if (printerOffline && !always) { Serial.println("sendGcode skipped: printer offline"); return false; }
   HTTPClient http;
   http.setConnectTimeout(800);
   http.setTimeout(2000);
@@ -4788,13 +4900,22 @@ void sendGcode(String command) {
   }
   json += "\"}";
   
-  http.POST(json);
+  int code = http.POST(json);
   http.end();
+  // Moonraker answers when the macro is finished, so no answer yet is normal for long ones.
+  return code == HTTPC_ERROR_READ_TIMEOUT || (code >= 200 && code < 300);
+}
+
+// Text going into a web page: a name like Nate's U1 must not end the input box early.
+static String htmlText(String s) {
+  s.replace("&", "&amp;"); s.replace("<", "&lt;"); s.replace(">", "&gt;");
+  s.replace("'", "&#39;"); s.replace("\"", "&quot;");
+  return s;
 }
 
 String getWebHeader(String activePage) {
   String html = "<html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1'>";
-  if (activePage == "home") { html += "<meta http-equiv='refresh' content='5'>"; }
+  if (activePage == "home") { html += "<script>var ed=0;document.addEventListener('input',function(){ed=1});setInterval(function(){if(!ed)location.reload()},5000);</script>"; }
   
   html += "<style>";
   html += "body { background:#0f1115; color:white; font-family:sans-serif; margin:0; padding:20px; } ";
@@ -4952,6 +5073,9 @@ void handleRoot() {
   for(int i=0; i<4; i++) {
       html += "<div style='display:flex; justify-content:space-between; margin-bottom:10px;'>";
       html += "<label style='color:#888;'>Tool " + String(i+1) + " Type: <select name='t" + String(i) + "_type' style='background:#1a1d24; color:white; border:1px solid #333; padding:5px;'>";
+      bool listed = false;
+      for (int j=0; j<10; j++) if (filType[i] == FIL_TYPES[j]) listed = true;
+      if (!listed) html += "<option value='" + htmlText(filType[i]) + "' selected>" + htmlText(filType[i]) + "</option>";
       for (int j=0; j<10; j++) {
           String sel = (filType[i] == FIL_TYPES[j]) ? "selected" : "";
           html += "<option value='" + FIL_TYPES[j] + "' " + sel + ">" + FIL_TYPES[j] + "</option>";
@@ -5165,9 +5289,9 @@ void handleTech() {
   html += "<label style='color:#888; font-weight:bold; font-size:12px;'>PRINTER IP ADDRESS</label><br>";
   html += "<input type='text' name='ip' value='" + String(printerIP) + "'>";
   html += "<label style='color:#888; font-weight:bold; font-size:12px;'>DISPLAY NAME</label><br>";
-  html += "<input type='text' name='name' value='" + String(printerName) + "'>";
+  html += "<input type='text' name='name' value='" + htmlText(printerName) + "'>";
   html += "<label style='color:#888; font-weight:bold; font-size:12px;'>SCREEN URL (mDNS Hostname)</label><br>";
-  html += "<input type='text' name='mdns' value='" + String(mdnsName) + "'>";
+  html += "<input type='text' name='mdns' value='" + htmlText(mdnsName) + "'>";
   
   html += "<label style='color:#888; font-weight:bold; font-size:12px;'>INVERT DISPLAY COLORS</label><br>";
   html += "<select name='invert_display'>";
@@ -5179,7 +5303,7 @@ void handleTech() {
   html += "<label style='color:#888; font-weight:bold; font-size:12px;'>SCREEN ROTATION</label><br>";
   html += "<select name='rotation'>";
   html += "<option value='3'" + String(currentRot == 3 ? " selected" : "") + ">Landscape Default</option>";
-  html += "<option value='1'" + String(currentRot == 1 ? " selected" : "") + ">Landscape Inverted</option>";
+  html += "<option value='1'" + String(currentRot == 1 ? " selected" : "") + ">Landscape Upside Down (flipped)</option>";
   html += "<option value='0'" + String(currentRot == 0 ? " selected" : "") + ">Portrait</option>";
   html += "<option value='2'" + String(currentRot == 2 ? " selected" : "") + ">Portrait Inverted</option>";
   html += "</select>";
@@ -5301,16 +5425,24 @@ void handleTech() {
 
 void handleFileUpload() {
   HTTPUpload& upload = server.upload();
+  static String name; static bool good = false;
   if (upload.status == UPLOAD_FILE_START) {
     String filename = upload.filename;
     if (!filename.startsWith("/")) filename = "/" + filename;
     if (SD.exists(filename)) SD.remove(filename);
     fsUploadFile = SD.open(filename, FILE_WRITE);
+    name = filename; good = (bool)fsUploadFile;
   } else if (upload.status == UPLOAD_FILE_WRITE) {
-    if (fsUploadFile) fsUploadFile.write(upload.buf, upload.currentSize);
+    if (good && fsUploadFile.write(upload.buf, upload.currentSize) != upload.currentSize) good = false;
+  } else if (upload.status == UPLOAD_FILE_ABORTED) {
+    if (fsUploadFile) { fsUploadFile.close(); SD.remove(name); }
+    good = false;
+    showToast("Upload failed", "The connection dropped", true);
   } else if (upload.status == UPLOAD_FILE_END) {
+    if (!good) showToast("Upload failed", "SD card full or missing?", true);
     if (fsUploadFile) {
       fsUploadFile.close();
+      if (!good) SD.remove(name);
       sdCardUsed = SD.usedBytes() / (1024 * 1024);
       loadFilesFromSD(); 
     }
@@ -5319,16 +5451,22 @@ void handleFileUpload() {
 
 void handleControl() {
   if (printerType == PT_KOBRA) { server.send(400, "text/plain", "Kobra is watch-only"); return; }
-  if (server.hasArg("bed") && server.arg("bed") != "") sendGcode("M140 S" + server.arg("bed"));
-  if (server.hasArg("tool") && server.arg("tool") != "") sendGcode("M104 T" + String(activeTool) + " S" + server.arg("tool"));
-  if (server.hasArg("t0") && server.arg("t0") != "") sendGcode("M104 T0 S" + server.arg("t0"));
-  if (server.hasArg("t1") && server.arg("t1") != "") sendGcode("M104 T1 S" + server.arg("t1"));
-  if (server.hasArg("t2") && server.arg("t2") != "") sendGcode("M104 T2 S" + server.arg("t2"));
-  if (server.hasArg("t3") && server.arg("t3") != "") sendGcode("M104 T3 S" + server.arg("t3"));
-  if (server.hasArg("tool_active") && server.arg("tool_active") != "") sendGcode("T" + server.arg("tool_active"));
-  if (server.hasArg("speed") && server.arg("speed") != "") sendGcode("M220 S" + server.arg("speed"));
-  if (server.hasArg("fan") && server.arg("fan") != "") sendGcode("M106 S" + server.arg("fan"));
-  
+  // Only plain numbers inside sane limits: the text goes straight into a printer command.
+  auto num = [](const char *arg, int hi, int &v) {
+    String a = server.arg(arg); a.trim();
+    if (!a.length() || !isDigit(a[0])) return false;
+    v = constrain((int)a.toInt(), 0, hi);
+    return true;
+  };
+  int v;
+  if (num("bed", 120, v)) sendGcode("M140 S" + String(v));
+  if (num("tool", 350, v) && activeTool >= 0) sendGcode("M104 T" + String(activeTool) + " S" + String(v));
+  const char *tools[] = {"t0", "t1", "t2", "t3"};
+  for (int i = 0; i < 4; i++) if (num(tools[i], 350, v)) sendGcode("M104 T" + String(i) + " S" + String(v));
+  if (num("tool_active", 15, v) && currentState != "printing") sendGcode("T" + String(v));
+  if (num("speed", 300, v)) sendGcode("M220 S" + String(max(v, 10)));
+  if (num("fan", 255, v)) sendGcode("M106 S" + String(v));
+
   server.sendHeader("Location", "/", true);
   server.send(302, "text/plain", "");
 }

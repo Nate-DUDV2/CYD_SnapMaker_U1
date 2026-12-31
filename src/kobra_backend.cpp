@@ -31,7 +31,7 @@ static bool useUploaded = false;             // which cert the next login tries
 static unsigned long lastAceQuery = 0;
 
 // Commands queued by the UI, published by the poll task.
-struct KbCmd { char type[16]; char action[16]; String data; };
+struct KbCmd { char type[16]; char action[16]; String data; unsigned long at; };
 static const int CMD_N = 8;
 static KbCmd kbCmds[CMD_N];
 static int kbCmdHead = 0, kbCmdCount = 0;
@@ -317,14 +317,21 @@ static void publishQuery(const char *type, const char *action, const char *dataJ
   mqtt->publish(t.c_str(), body.c_str());
 }
 
-static void queueCmd(const char *type, const char *action, const String &data) {
+// Anything that makes the printer do something is refused while the link is down: it must
+// never be kept and sent minutes later. Asking for the file list may wait for the link.
+static bool queueCmd(const char *type, const char *action, const String &data) {
+  if (strcmp(type, "file") != 0 && (kbLink != KB_CONNECTED || WiFi.status() != WL_CONNECTED)) return false;
+  bool ok = false;
   lock();
   if (kbCmdCount < CMD_N) {
     KbCmd &c = kbCmds[(kbCmdHead + kbCmdCount) % CMD_N];
     strlcpy(c.type, type, sizeof(c.type)); strlcpy(c.action, action, sizeof(c.action)); c.data = data;
+    c.at = millis();
     kbCmdCount++;
+    ok = true;
   }
   unlock();
+  return ok;
 }
 
 static void flushCmds() {
@@ -334,6 +341,7 @@ static void flushCmds() {
     if (kbCmdCount == 0) { unlock(); return; }
     c = kbCmds[kbCmdHead]; kbCmdHead = (kbCmdHead + 1) % CMD_N; kbCmdCount--;
     unlock();
+    if (strcmp(c.type, "file") != 0 && millis() - c.at > 5000) continue;   // too old, the moment has passed
     publishQuery(c.type, c.action, c.data.c_str());
   }
 }
@@ -544,7 +552,7 @@ void kobraAppendLogHtml(String &html, int maxEntries, int maxChars) {
 // ---------------------------------------------------------------------------
 // Commands (same messages Anycubic's app, KobraCommandCenter and LayerHQ send)
 // ---------------------------------------------------------------------------
-void kobraPrintControl(const char *action) { queueCmd("print", action, "{\"taskid\":\"-1\"}"); }
+bool kobraPrintControl(const char *action) { return queueCmd("print", action, "{\"taskid\":\"-1\"}"); }
 
 void kobraMove(int axis, int dir, float mm) {
   queueCmd("axis", "move", String("{\"axis\":") + axis + ",\"move_type\":" + (dir > 0 ? 1 : 0) + ",\"distance\":" + String(mm, mm < 1 ? 1 : 0) + "}");

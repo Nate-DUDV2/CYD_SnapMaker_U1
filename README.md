@@ -58,6 +58,10 @@ On first boot the screen shows **"Wi-Fi Setup Required"**.
 2. A setup page opens (if not, go to `http://192.168.4.1`).
 3. Pick your home Wi-Fi, enter the password, and set the **printer type** and **printer IP**. Save; the screen restarts.
 
+**Upside down in the case?** Press and hold the screen until the bar along the bottom fills (about 1 second), on this page or while it starts up. It flips, restarts and stays that way.
+
+On the 2.8" and 4.0" the setup page also shows the battery level, when there is a battery.
+
 ### 2. Touch calibration (2.8" and 4.0" only)
 Resistive screens ask you to tap 4 crosshairs once. Use a stylus or pen tip. The capacitive screens (4.3", 5", 7") need no calibration.
 
@@ -84,7 +88,7 @@ The sidebar tabs are **H**ome, **F**ilament (or **T**ools on the U1), **M**ove, 
   - set its **colour** (or enter any **HEX** colour),
   - **Load** or **Unload** it (disabled while printing; the K2 heats the nozzle for that material first).
 - **Tools (U1):** each toolhead's material, colour, temperature presets, attach/park and load/unload.
-- **Move:** jog X / Y / Z and home.
+- **Move:** jog X / Y / Z and home (locked while a print is running).
 - **Print:** start files stored on the printer, its USB stick (Kobra), or this screen's **microSD card** (uploaded to the printer, then started).
   - **U1:** turn on bed levelling or timelapse, or send T0 to another tool before printing.
   - **K2:** choose which **CFS slot** the print's first colour comes from.
@@ -136,5 +140,7 @@ Unit tests for the printer parsing code run on your PC: `pio test -e native`.
 
 Code layout:
 - `src/main.cpp`: screen, touch, web dashboard, U1 and K2 (Moonraker).
+- `src/boot_splash.h`: the animated boot screen (logo made by `tools/make_boot_logo.py`).
+- `src/gcode_patch.h`: puts the U1 print options into a file.
 - `src/kobra_backend.*`: Anycubic Kobra LAN pairing and MQTT.
 - `lib/PrinterParse/`: printer data parsing (K2 CFS, Kobra reports, material codes), covered by the tests in `test/`.

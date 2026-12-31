@@ -31,7 +31,7 @@ void kobraForgetPairing();                   // next service() re-pairs
 void kobraAppendLogHtml(String &html, int maxEntries = 8, int maxChars = 700);   // last raw MQTT messages, HTML-escaped
 
 // Commands (UI side; queued and sent by the poll task while connected).
-void kobraPrintControl(const char *action);   // "pause", "resume", "stop"
+bool kobraPrintControl(const char *action);   // "pause", "resume", "stop"; false = not connected, not sent
 void kobraMove(int axis, int dir, float mm);  // axis 2 = X, 1 = Y, 3 = Z; dir +1 / -1
 void kobraHome(bool zOnly);
 // ACE Pro slot editing (box 0, slot 0..3). Same bodies as Anycubic's cloud orders
